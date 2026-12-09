@@ -5,7 +5,10 @@ The app needs the URL of your Adversarial API and the credentials of a
 credential service account. The setup page in the app writes those values, and
 this script does the same work from a shell. Use it for a scripted install.
 
-Splunk keeps the values encrypted in the secret store.
+Splunk keeps the values encrypted in the secret store. The script sends them
+to the endpoint `/services/adversarial/settings` of the app, which writes the
+secret store with the system token. The Splunk user needs write permission on
+the app, and no secret store capability. See `adversarial_broker.py`.
 
 Examples
 --------
@@ -15,11 +18,13 @@ Store the settings:
         --base-url https://api.adversarial.com/api \\
         --client-id arm_sa_... --client-secret arm_sk_...
 
-Store the secret of another service account. An alert then sends to it when
-its `param.client_id` names that client ID:
+Store the secret of another service account, with the API URL of its
+organization. An alert then sends to it when its `param.client_id` names that
+client ID. Without `--base-url`, the account uses the default API URL:
 
     $SPLUNK_HOME/bin/splunk cmd python3 configure_credentials.py \\
-        --add-client --client-id arm_sa_... --client-secret arm_sk_...
+        --add-client --client-id arm_sa_... --client-secret arm_sk_... \\
+        --base-url https://api.adversarial.com/api
 
 Send the requests to the API through an HTTP proxy. The proxy user and
 password are optional. Give only the proxy options to change only the proxy,
@@ -48,11 +53,11 @@ environment variables.
 
 import argparse
 import getpass
+import json
 import os
 import sys
 
-from adversarial_api import AdversarialClient, ApiError, TransportError, check_proxy_url
-from splunk_rest import SplunkRest, SplunkRestError
+from splunk_rest import SETTINGS_PATH, SplunkRest, SplunkRestError
 
 DEFAULT_MANAGEMENT_URI = "https://localhost:8089"
 
@@ -127,73 +132,65 @@ def connect(options):
     return rest
 
 
+def refusal(error):
+    """Return the message of a refused settings request."""
+    text = str(error)
+    try:
+        return json.loads(text[text.index("{"):])["error"]
+    except (ValueError, KeyError, TypeError):
+        return text
+
+
+def settings(rest, operation=None, **fields):
+    """Call the settings endpoint. GET without an operation, else POST."""
+    if operation is None:
+        return rest._call("GET", SETTINGS_PATH)  # noqa: SLF001
+    fields["operation"] = operation
+    return rest._call(  # noqa: SLF001
+        "POST", SETTINGS_PATH, {name: value for name, value in fields.items() if value is not None}
+    )
+
+
 def show(rest):
-    config = rest.read_config()
-    if not config:
+    view = settings(rest)
+    if not view.get("configured"):
         print("The app has no stored settings.")
         return 1
-    default = config.get("client_id")
-    stored = rest.stored_client_ids()
-    print("base_url:        %s" % config.get("base_url"))
-    print("default client:  %s" % default)
-    print("proxy:           %s" % (config.get("proxy_url") or "(none)"))
-    if config.get("proxy_url") and config.get("proxy_user"):
-        password = "stored" if rest.read_proxy_password() else "MISSING"
-        print("proxy user:      %s (password %s)" % (config["proxy_user"], password))
-    print("stored secrets:  %s" % (", ".join(stored) or "(none)"))
-    if default and default not in stored:
+    print("base_url:        %s" % view["base_url"])
+    print("default client:  %s" % view["client_id"])
+    print("proxy:           %s" % (view["proxy_url"] or "(none)"))
+    if view["proxy_user"]:
+        password = "stored" if view["proxy_password_stored"] else "MISSING"
+        print("proxy user:      %s (password %s)" % (view["proxy_user"], password))
+    for client in view["clients"]:
+        print("stored secret:   %s -> %s" % (client["client_id"], client["base_url"]))
+    if view["client_id"] not in [client["client_id"] for client in view["clients"]]:
         print("warning:         the default client has no stored secret.")
-    tokens = [name for name in rest.list_usernames() if name.startswith("token_")]
-    print("token caches:    %d" % len(tokens))
+    print("token caches:    %d" % view["token_caches"])
     return 0
 
 
 def verify(rest, options):
-    """Exchange a stored secret for a token and report what the account may do."""
-    config = rest.read_config()
-    base_url = options.base_url or config.get("base_url")
-    client_id = options.client_id or config.get("client_id")
-    secret = rest.read_client_secret(client_id) if client_id else None
-    missing = [name for name, value in (("base_url", base_url), ("client_id", client_id),
-                                        ("client_secret", secret)) if not value]
-    if missing:
-        print("The app is not set up. Missing: %s" % ", ".join(missing), file=sys.stderr)
-        return 1
+    """Exchange a stored secret for a token and report what the account may do.
 
-    proxy = rest.proxy(config)
-    if config.get("proxy_url"):
-        print("Proxy: %s" % config["proxy_url"])
-    client = AdversarialClient(
-        base_url, client_id, secret,
-        log=lambda level, message: print("%s %s" % (level, message)),
-        proxy=proxy or None,
-    )
-    try:
-        token = client.access_token(force_new=True)
-    except (ApiError, TransportError) as error:
-        print("The token request failed: %s" % error, file=sys.stderr)
+    The endpoint sends the requests, so the secret never leaves Splunk.
+    """
+    answer = settings(rest, "verify", client_id=options.client_id, base_url=options.base_url)
+    for level, message in answer.get("log") or []:
+        print("%s %s" % (level, message))
+    if not answer.get("ok"):
+        error = answer.get("error") or {}
+        detail = error.get("message") or "HTTP %s from %s: %s" % (
+            error.get("status"), error.get("url"), (error.get("body") or "")[:400])
+        print("The check failed: %s" % detail, file=sys.stderr)
         return 1
-
-    def get(path):
-        return client._request(  # noqa: SLF001 - a check needs one plain GET
-            "GET",
-            base_url.rstrip("/") + path,
-            headers={"Authorization": "Bearer " + token},
-        )
-
-    try:
-        # `GET /v1/users/me` shows which service account the token belongs to.
-        identity = get("/v1/users/me")
-        # The effective permissions are the roles of the service account.
-        granted = get("/v1/users/me/permissions")
-    except (ApiError, TransportError) as error:
-        print("The token works, but the identity check failed: %s" % error, file=sys.stderr)
-        return 1
+    if answer.get("proxy_url"):
+        print("Proxy: %s" % answer["proxy_url"])
+    identity = answer["identity"]
     print("The credentials work. The service account is %s (%s), client %s."
-          % (identity.get("first_name"), identity.get("email"), client_id))
-    print("Roles: %s" % (", ".join(granted.get("roles") or []) or "(none)"))
-    return report_permissions(set(granted.get("permissions") or []),
-                              requirements(options.require))
+          % (identity.get("first_name"), identity.get("email"), answer["client_id"]))
+    print("Roles: %s" % (", ".join(answer["roles"]) or "(none)"))
+    return report_permissions(set(answer["permissions"]), requirements(options.require))
 
 
 def report_permissions(granted, required=()):
@@ -220,84 +217,53 @@ def report_permissions(granted, required=()):
     return 0
 
 
-def proxy_settings(options, config):
-    """Return (proxy_url, proxy_user, problem) from the options and the config.
-
-    A missing option keeps the stored value. `--no-proxy` removes the proxy.
-    """
-    if options.no_proxy:
-        return "", "", None
-    url = config.get("proxy_url", "") if options.proxy_url is None else options.proxy_url.strip()
-    user = config.get("proxy_user", "") if options.proxy_user is None else options.proxy_user.strip()
-    problem = check_proxy_url(url) if url else None
-    return url, user, problem
-
-
-def store_proxy(rest, options, base_url, client_id, config):
-    """Write the config with the proxy settings. Returns an exit code."""
-    url, user, problem = proxy_settings(options, config)
-    if problem:
-        print(problem, file=sys.stderr)
-        return 2
-    if url and user and options.proxy_password is None and not rest.read_proxy_password():
-        print("Give --proxy-password for the proxy user %s." % user, file=sys.stderr)
-        return 2
-    if url and user and options.proxy_password is not None:
-        rest.write_proxy_password(options.proxy_password)
-    rest.write_config(base_url, client_id, url, user)
-    if url:
-        print("The requests go through the proxy %s." % url)
-    return 0
-
-
 def store(rest, options):
-    """Store the default settings or, with --add-client, one more secret.
+    """Store the default settings or, with --add-client, one more account.
 
-    Only proxy options change only the proxy, and keep the other settings.
+    An option that the command does not give keeps its stored value, so only
+    proxy options change only the proxy.
     """
-    proxy_only = (
-        not options.add_client
-        and not (options.base_url or options.client_id or options.client_secret)
-        and (options.no_proxy or options.proxy_url is not None or options.proxy_user is not None
-             or options.proxy_password is not None)
-    )
-    if proxy_only:
-        config = rest.read_config()
-        if not config:
-            print("Store the API settings before the proxy.", file=sys.stderr)
-            return 2
-        code = store_proxy(rest, options, config["base_url"], config["client_id"], config)
-        if code == 0 and options.no_proxy:
-            print("The requests go directly to the API.")
-        return code
-
-    needed = [("--client-id", options.client_id), ("--client-secret", options.client_secret)]
-    if not options.add_client:
-        needed.insert(0, ("--base-url", options.base_url))
-    missing = [name for name, value in needed if not value]
-    if missing:
-        print("Give a value for: %s" % ", ".join(missing), file=sys.stderr)
-        return 2
-
-    rest.write_client_secret(options.client_id, options.client_secret)
     if options.add_client:
+        missing = [name for name, value in (("--client-id", options.client_id),
+                                            ("--client-secret", options.client_secret))
+                   if not value]
+        if missing:
+            print("Give a value for: %s" % ", ".join(missing), file=sys.stderr)
+            return 2
+        settings(rest, "add_client", client_id=options.client_id,
+                 client_secret=options.client_secret, base_url=options.base_url)
         print("The secret of %s is stored. An alert uses it when param.client_id names it."
               % options.client_id)
         return 0
-    code = store_proxy(rest, options, options.base_url, options.client_id, rest.read_config())
-    if code:
-        return code
-    rest.mark_configured()
-    print("The settings are stored. Default client ID: %s" % options.client_id)
+    view = settings(rest, "save", base_url=options.base_url, client_id=options.client_id,
+                    client_secret=options.client_secret, proxy_url=options.proxy_url,
+                    proxy_user=options.proxy_user, proxy_password=options.proxy_password,
+                    no_proxy="1" if options.no_proxy else None)
+    if view["proxy_url"]:
+        print("The requests go through the proxy %s." % view["proxy_url"])
+    elif options.no_proxy:
+        print("The requests go directly to the API.")
+    print("The settings are stored. Default client ID: %s" % view["client_id"])
     return 0
 
 
 def run(rest, options):
+    """Run the command. Returns an exit code: 2 when the app refuses a value."""
+    try:
+        return run_command(rest, options)
+    except SplunkRestError as error:
+        if error.status != 400:
+            raise
+        print(refusal(error), file=sys.stderr)
+        return 2
+
+
+def run_command(rest, options):
     if options.clear_token_cache:
-        print("Removed %d cached token pairs." % rest.clear_token_caches())
+        print("Removed %d cached token pairs." % settings(rest, "clear_tokens")["removed"])
         return 0
     if options.remove_client:
-        rest.delete_client(options.remove_client)
+        settings(rest, "remove_client", client_id=options.remove_client)
         print("Removed the secret and the cached token of %s." % options.remove_client)
         return 0
     if options.show:
@@ -322,8 +288,10 @@ def main(argv):
     try:
         return run(rest, options)
     except SplunkRestError as error:
-        # The Splunk user may lack the capability to read or write the store.
-        print("The Splunk secret store refused the request: %s" % error, file=sys.stderr)
+        if error.status == 403:
+            print(refusal(error), file=sys.stderr)
+            return 1
+        print("The settings endpoint of the app failed: %s" % error, file=sys.stderr)
         return 1
 
 

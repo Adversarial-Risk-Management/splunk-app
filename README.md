@@ -209,12 +209,17 @@ outside the Python standard library.
 
 **Archive, for Splunk Web**
 
-To make an archive for **Apps > Manage Apps > Install app from file**, run:
+Install or upgrade the release archive in **Apps > Manage Apps > Install app
+from file** (or with `$SPLUNK_HOME/bin/splunk install app`). Splunk reloads the
+app endpoints and web proxy automatically, with no restart.
+
+To build the archive from this repository, run:
 
     dev/package.sh
 
 The script writes `dist/adversarial.tar.gz`. The archive holds one top-level
-directory, `adversarial`, which is what Splunk expects.
+directory, `adversarial`, which is what Splunk expects. If you extract it
+directly onto disk instead of using Splunk's install command, restart Splunk:
 
     tar -xzf dist/adversarial.tar.gz -C $SPLUNK_HOME/etc/apps/
     $SPLUNK_HOME/bin/splunk restart
@@ -235,17 +240,43 @@ The app keeps these entries in the secret store, in the realm `adversarial`:
 
 | Entry | Content |
 | --- | --- |
-| `config` | The API URL, the default client ID, the proxy URL and the proxy user. No secret. |
+| `config` | The API URL, the default client ID, the proxy URL, the proxy user, and the API URL of each other service account. No secret. |
 | `secret_<client ID>` | The client secret of one service account. |
 | `proxy_password` | The password of the proxy user. |
 | `token_<client ID>` | The cached token pair of one service account. |
 
-The setup page reads only `config`, so no secret reaches the browser.
+**Who can do what**
 
-Only the `admin` and `sc_admin` roles can read or change these entries. To let
-the alerts of another role use the actions, give that role the
-`list_storage_passwords` and `edit_storage_passwords` capabilities, and add it
-to the `[passwords]` stanza of `metadata/local.meta`. See
+Splunk lets a user read or change the secret store only with the
+`list_storage_passwords` and `edit_storage_passwords` capabilities. Those
+capabilities open the secrets of every app on the server, so the app does not
+ask for them. No user of the app needs them, and the app needs no change to
+the roles of the server.
+
+The app holds two REST endpoints, in `bin/adversarial_broker.py`. splunkd runs
+them with a token of `splunk-system-user` (`passSystemAuth` in
+`default/restmap.conf`). They read and write only the entries of this app, and
+no secret leaves Splunk. Each endpoint checks the permissions of its caller:
+
+| Endpoint | Used by | The caller needs |
+| --- | --- | --- |
+| `/services/adversarial/settings` | The setup page and `configure_credentials.py` | Write permission on the app. The app ships with write for `admin`, `power` and `sc_admin`. |
+| `/services/adversarial/send` | The alert actions | Read permission on the alert action. The app ships with read for every role. |
+
+To change who can configure the app or use an action, change the permissions
+of the app or of the alert action in **Apps > Manage Apps > Permissions**. The
+alert of a user without read permission on the action also cannot hold the
+action, because Splunk hides it.
+
+The alert action does not hold the credentials. It sends each record and
+comment to `/services/adversarial/send`, which sends them to the API and
+returns the answer.
+
+A stored secret goes only to the API URL that was stored with it. A change of
+the client ID, the API URL or the proxy therefore needs the client secret
+again, and a change of the proxy URL or user needs the proxy password again.
+A user who may configure the app can then not send a stored secret to a host
+of their choice. See
 [Secret storage RBAC](https://dev.splunk.com/enterprise/docs/developapps/manageknowledge/secretstorage/secretstoragerbac/).
 
 **Setup page**
@@ -268,12 +299,14 @@ Splunk **App configuration** page, with a button to the setup page.
         --client-id arm_sa_... \
         --client-secret arm_sk_...
 
-The script writes to the Splunk secret store, so it must sign in to Splunk. It
-asks for the password of the `admin` user. To give the credentials in the
-command, use `--splunk-user` and `--splunk-password`, or set `SPLUNK_USERNAME`
-and `SPLUNK_PASSWORD` in the environment.
+The script sends the values to the settings endpoint of the app, so it must sign
+in to Splunk as a user with write permission on the app. It asks for the
+password of the `admin` user. To use another user, or to give the credentials
+in the command, use `--splunk-user` and `--splunk-password`, or set
+`SPLUNK_USERNAME` and `SPLUNK_PASSWORD` in the environment. Options that the
+command does not give keep their stored values.
 
-To check the credentials, use the `--verify` option. The check gets a token,
+To check the credentials, use the `--verify` option. The endpoint gets a token,
 reads the service account identity and its roles, and names the alert actions
 that the account can run. It does not create a record. `--require` names what
 your alerts use, and the check fails when the account cannot do it:
@@ -292,15 +325,20 @@ your alerts use, and the check fails when the account cannot do it:
 **More than one organization**
 
 An alert can send its records to another service account, for example in a
-second organization. Store the secret of that account first:
+second organization. Store the secret of that account first, with the API URL
+of its organization. Without `--base-url`, the account uses the default API
+URL. Store the default settings before you add an account.
 
     $SPLUNK_HOME/bin/splunk cmd python3 configure_credentials.py --add-client \
-        --client-id arm_sa_... --client-secret arm_sk_...
+        --client-id arm_sa_... --client-secret arm_sk_... \
+        --base-url https://api.adversarial.com/api
 
-Then set `param.client_id` of the alert to that client ID, and
-`param.base_url` if the organization uses another API URL. Splunk keeps a saved
-alert in plain text, so an alert never holds a secret. An alert that names a
-client ID with no stored secret stops with exit code 2. To check that account,
+Then set `param.client_id` of the alert to that client ID. The action sends the
+records to the API URL stored for that account. `param.base_url` is optional.
+If an alert sets it, it must be the URL stored for the account, else the alert
+stops with exit code 2. Splunk keeps a saved alert in plain text, so an alert
+never holds a secret. An alert that names a client ID with no stored secret
+stops with exit code 2. To check that account,
 run `--verify --client-id arm_sa_...`. To remove it, run
 `--remove-client arm_sa_...`.
 
@@ -555,6 +593,9 @@ Splunk stops an alert action after `maxtime` (default 5 minutes). See
 | Problem | Action |
 | --- | --- |
 | Exit code 2 | Read the log. It names the setting and the valid values. If the credentials are missing, open the setup page and store them again. |
+| Exit code 2 and "may not use this alert action" | The owner of the alert has no read permission on the alert action. Change the permissions of the action in the Adversarial app. |
+| Exit code 2 and "not the API URL stored for" | The alert sets `param.base_url` to another URL than the one stored for its service account. Remove `param.base_url`, or store the account with `--add-client --base-url`. |
+| The setup page says "needs write permission" | Your Splunk user has no write permission on the Adversarial app. Use a user with write permission, or change the permissions of the app. |
 | Exit code 2 and "no client secret" | The alert sets `param.client_id` to an account with no stored secret. Run `configure_credentials.py --add-client`. |
 | Exit code 3 | The token endpoint refused the client ID or the secret. Check that both are correct, that the service account is not disabled or expired, and that the IP allowlist holds the address of the Splunk server. The API gives the same answer for each cause. |
 | Exit code 4 | Check the source name and the tags. Both must exist in your organization. The risk sources and the incident sources are two separate lists. If the log says that the API limited the request rate, lower the maximum records or make the search return fewer rows. |
@@ -570,14 +611,17 @@ Splunk stops an alert action after `maxtime` (default 5 minutes). See
 | `bin/adversarial_risk.py` | The risk alert action |
 | `bin/adversarial_alert.py` | The parts that both actions share |
 | `bin/adversarial_api.py` | The API client and the token logic |
-| `bin/splunk_rest.py` | Access to the Splunk secret store |
+| `bin/splunk_rest.py` | Access to the Splunk secret store, and the client of the broker endpoints |
+| `bin/adversarial_broker.py` | The broker endpoints: settings and send, with the system token |
+| `bin/adversarial_settings_handler.py`, `bin/adversarial_send_handler.py` | The persistent REST handlers of the two endpoints |
 | `bin/configure_credentials.py` | Setup from the command line |
 | `default/app.conf` | The name, the version and the visibility of the app |
 | `default/alert_actions.conf` | The alert actions and their default values |
 | `default/data/ui/alerts/` | The alert forms |
 | `default/savedsearches.conf` | The example alerts, disabled |
 | `default/props.conf` | The source types of the sample data |
-| `default/restmap.conf` | The save-time check of an alert |
+| `default/restmap.conf` | The save-time check of an alert, and the broker endpoints |
+| `default/web.conf` | Exposes the settings endpoint to Splunk Web for the setup page |
 | `default/data/ui/nav/default.xml` | The menu of the app |
 | `default/data/ui/views/adversarial_setup.xml` | The setup page |
 | `appserver/static/adversarial_setup.js` | The setup page logic |

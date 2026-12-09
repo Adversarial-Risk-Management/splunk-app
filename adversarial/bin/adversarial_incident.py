@@ -120,7 +120,7 @@ def send(payload):
             alert.log("FATAL", "Validation error: %s" % problem)
         return EXIT_VALIDATION_FAILED
 
-    client, code = alert.connect(payload)
+    client, code = alert.connect(payload, ACTION)
     if client is None:
         return code
 

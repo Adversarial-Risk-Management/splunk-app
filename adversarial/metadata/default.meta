@@ -25,8 +25,9 @@ export = system
 export = system
 
 # The secret store entries: the settings, the client secrets and the cached
-# tokens. Only an administrator reads or changes them. To let the alerts of
-# another role use the actions, add that role here in local.meta. The role also
-# needs the list_storage_passwords and edit_storage_passwords capabilities.
+# tokens. Only the broker endpoints of bin/adversarial_broker.py read and write
+# them, with the system token. Users need no secret store capability:
+#   - to configure the app, write permission on the app (the [] stanza);
+#   - to use an alert action, read permission on it ([alert_actions]).
 [passwords]
 access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]

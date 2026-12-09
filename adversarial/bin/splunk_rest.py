@@ -1,8 +1,10 @@
 """Access to the Splunk management API from an alert action.
 
-Splunk gives an alert action a session key on standard input. The alert action
-uses that key to read its configuration from the Splunk secret store
-(`storage/passwords`), where Splunk keeps the value encrypted on disk.
+Splunk keeps the settings and the credentials of the app encrypted in its
+secret store (`storage/passwords`). Only the handlers of
+`adversarial_broker.py` read and write them, with the system token that splunkd
+gives them. The setup page, the command-line setup and the alert actions call
+those handlers with the session key of their user. See `BrokerClient`.
 
 The module uses only the Python standard library.
 """
@@ -13,12 +15,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from adversarial_api import proxy_with_credentials
+from adversarial_api import (
+    ApiError,
+    ProxyError,
+    TokenError,
+    TransportError,
+    proxy_with_credentials,
+)
 
 # The app owns one realm in the secret store. These entries live in it:
 #
-#   config               the API URL, the default client ID, and the proxy URL
-#                        and proxy user, as JSON
+#   config               the API URL, the default client ID, the proxy URL and
+#                        proxy user, and the API URL of each other client, as
+#                        JSON
 #   secret_<client ID>   the client secret of one service account
 #   token_<client ID>    the cached OAuth token pair of one service account
 #   proxy_password       the password of the proxy user
@@ -46,9 +55,23 @@ def token_username(client_id):
 
 HTTP_TIMEOUT_SECONDS = 30
 
+# A broker request can wait for the token request and the API request, each up
+# to the timeout of `adversarial_api`.
+BROKER_TIMEOUT_SECONDS = 120
+
+SETTINGS_PATH = "/services/adversarial/settings"
+SEND_PATH = "/services/adversarial/send"
+
 
 class SplunkRestError(Exception):
-    """A request to the Splunk management API failed."""
+    """A request to the Splunk management API failed.
+
+    `status` is the HTTP status, or None when no answer came.
+    """
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class SplunkRest:
@@ -70,7 +93,7 @@ class SplunkRest:
 
     # -- HTTP ------------------------------------------------------------
 
-    def _call(self, method, path, fields=None):
+    def _call(self, method, path, fields=None, timeout=HTTP_TIMEOUT_SECONDS):
         url = "%s/%s" % (self.server_uri, path.lstrip("/"))
         separator = "&" if "?" in url else "?"
         url += separator + "output_mode=json"
@@ -79,13 +102,14 @@ class SplunkRest:
         if self.session_key:
             request.add_header("Authorization", "Splunk " + self.session_key)
         try:
-            with self._opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 text = response.read().decode("utf-8")
                 return json.loads(text) if text else {}
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", "replace")
             raise SplunkRestError(
-                "%s %s returned HTTP %s: %s" % (method, url, error.code, detail[:300])
+                "%s %s returned HTTP %s: %s" % (method, url, error.code, detail[:300]),
+                error.code,
             ) from error
         except (urllib.error.URLError, OSError) as error:
             raise SplunkRestError("%s %s failed: %s" % (method, url, error)) from error
@@ -120,7 +144,8 @@ class SplunkRest:
 
     def _passwords_path(self, username=None):
         # Entries live in the app namespace and belong to no single user.
-        # metadata/default.meta limits them to the admin and sc_admin roles.
+        # metadata/default.meta limits them to the admin and sc_admin roles,
+        # and the handlers of adversarial_broker.py use the system token.
         base = "/servicesNS/nobody/%s/storage/passwords" % urllib.parse.quote(self.app)
         if username is None:
             return base
@@ -179,8 +204,9 @@ class SplunkRest:
     def read_config(self):
         """Return the stored settings as a dictionary.
 
-        The keys are `base_url`, `client_id`, `proxy_url` and `proxy_user`. The
-        proxy keys are absent when no proxy is set.
+        The keys are `base_url`, `client_id`, `proxy_url`, `proxy_user` and
+        `clients`, the API URL of each other client. The proxy keys are absent
+        when no proxy is set.
         """
         raw = self.read_secret(CONFIG_USERNAME)
         if not raw:
@@ -190,12 +216,15 @@ class SplunkRest:
         except ValueError:
             raise SplunkRestError("The stored configuration is not valid JSON.")
 
-    def write_config(self, base_url, client_id, proxy_url="", proxy_user=""):
+    def write_config(self, base_url, client_id, proxy_url="", proxy_user="", clients=None):
         """Store the settings, without a secret.
 
         An empty proxy URL removes the proxy, and the proxy password with it.
+        `clients` maps each other client ID to its API URL.
         """
         config = {"base_url": base_url, "client_id": client_id}
+        if clients:
+            config["clients"] = clients
         if proxy_url:
             config["proxy_url"] = proxy_url
             if proxy_user:
@@ -287,3 +316,75 @@ class SecretStoreTokenCache:
 
     def save(self, state):
         self.rest.write_secret(self.username, json.dumps(state))
+
+
+class BrokerClient:
+    """The client of `/services/adversarial/send` for one alert action.
+
+    It has the methods of `AdversarialClient` that the alert actions use, and
+    raises the same exceptions. The handler sends the requests to the API with
+    the stored credentials, so the alert owner needs no access to the secret
+    store. `client_id` and `base_url` are the overrides of the alert.
+    """
+
+    def __init__(self, rest, action, client_id="", base_url="", log=None):
+        self.rest = rest
+        self.action = action
+        self.client_id = client_id
+        self.base_url = base_url
+        self.log = log or (lambda level, message: None)
+        self.token_source = None
+
+    def _send(self, operation, **fields):
+        fields.update(
+            action=self.action,
+            operation=operation,
+            client_id=self.client_id,
+            base_url=self.base_url,
+        )
+        answer = self.rest._call(  # noqa: SLF001
+            "POST", SEND_PATH, fields, timeout=BROKER_TIMEOUT_SECONDS
+        )
+        for level, message in answer.get("log") or []:
+            self.log(level, message)
+        if answer.get("ok"):
+            return answer
+        error = answer.get("error") or {}
+        kind = error.get("kind")
+        if kind == "token":
+            raise TokenError(error.get("status"), error.get("body", ""), error.get("url", ""))
+        if kind == "api":
+            raise ApiError(error.get("status"), error.get("body", ""), error.get("url", ""))
+        if kind == "proxy":
+            raise ProxyError(error.get("message", ""))
+        if kind == "transport":
+            raise TransportError(error.get("message", ""))
+        raise BrokerSettingsError(error.get("message", "The broker refused the request."))
+
+    def check(self):
+        """Check the stored settings. Returns the answer, with `proxy_url`."""
+        return self._send("check")
+
+    def _create(self, record):
+        answer = self._send("create", record=json.dumps(record))
+        self.token_source = answer.get("token_source")
+        return answer.get("result")
+
+    def _comment(self, identifier, text):
+        return self._send("comment", identifier=str(identifier), text=text).get("result")
+
+    def create_incident(self, incident):
+        return self._create(incident)
+
+    def create_risk(self, risk):
+        return self._create(risk)
+
+    def add_incident_comment(self, incident_id, text):
+        return self._comment(incident_id, text)
+
+    def add_risk_comment(self, risk_id, text):
+        return self._comment(risk_id, text)
+
+
+class BrokerSettingsError(Exception):
+    """The stored settings cannot serve the alert, for example no secret."""

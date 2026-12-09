@@ -88,9 +88,8 @@ from adversarial_api import (
     ProxyError,
     TokenError,
     TransportError,
-    check_proxy_url,
 )
-from splunk_rest import SecretStoreTokenCache, SplunkRest, SplunkRestError
+from splunk_rest import BrokerClient, BrokerSettingsError, SplunkRest, SplunkRestError
 
 OK = 0
 EXIT_VALIDATION_FAILED = 2
@@ -471,76 +470,36 @@ def check_choice(payload, setting, valid, allow_auto=False):
 
 
 def load_settings(payload):
-    """Read the API URL and the credentials.
+    """Read the API URL and the credentials from the payload.
 
-    The Splunk secret store holds the values that the setup page saved. An
-    alert can override the API URL and the client ID, which lets one Splunk
-    instance send records to more than one organization. The secret of an
-    overriding client ID must be in the secret store too: store it with
-    `configure_credentials.py --add-client`. The proxy setting applies to every
-    alert.
+    Only a test outside Splunk uses this path. In Splunk, `connect` uses the
+    broker of the app, and the payload holds no secret: an alert has no
+    `param.client_secret`, because Splunk keeps a saved alert in plain text.
     """
     config = payload["configuration"]
-    stored = {}
-    rest = None
-
-    session_key = payload.get("session_key")
-    server_uri = payload.get("server_uri")
-    if session_key and server_uri:
-        rest = SplunkRest(server_uri, session_key)
-        try:
-            stored = rest.read_config()
-        except SplunkRestError as error:
-            # The alert owner may not hold the capability to read the store.
-            # The alert still works if the settings carry the credentials.
-            log("WARN", "Could not read the app configuration: %s" % error)
-
-    client_id = (config.get("client_id") or "").strip() or stored.get("client_id", "")
-    # A payload carries a client secret only in a test outside Splunk. An
-    # alert has no `param.client_secret`, because Splunk keeps a saved alert
-    # in plain text.
-    secret = (config.get("client_secret") or "").strip()
-    if not secret and rest and client_id:
-        try:
-            secret = rest.read_client_secret(client_id) or ""
-        except SplunkRestError as error:
-            log("WARN", "Could not read the client secret of %s: %s" % (client_id, error))
-
-    proxy_url = stored.get("proxy_url") or ""
-    proxy = ""
-    if rest and proxy_url:
-        try:
-            proxy = rest.proxy(stored)
-        except SplunkRestError as error:
-            log("WARN", "Could not read the proxy password: %s" % error)
-            proxy = proxy_url
-
-    settings = {
-        "base_url": (config.get("base_url") or "").strip() or stored.get("base_url", ""),
-        "client_id": client_id,
-        "client_secret": secret,
-        "proxy_url": proxy_url,
-        "proxy": proxy,
+    return {
+        "base_url": (config.get("base_url") or "").strip(),
+        "client_id": (config.get("client_id") or "").strip(),
+        "client_secret": (config.get("client_secret") or "").strip(),
     }
-    return settings, rest
 
 
-def connect(payload):
+def connect(payload, action):
     """Build the API client. Returns (client, exit_code).
 
-    `client` is None when the app has no credentials. The token cache lives in
-    the Splunk secret store, so separate alert runs share one access token.
+    `client` is None when the action cannot send. In Splunk the client is a
+    `BrokerClient`: the endpoint `/services/adversarial/send` of the app reads
+    the stored credentials with the system token and calls the API. The owner
+    of the alert therefore needs no access to the secret store, only read
+    permission on the alert action. An alert can override the API URL and the
+    client ID. The secret of an overriding client ID must be in the secret
+    store, with its API URL: store it with `configure_credentials.py
+    --add-client`.
     """
-    settings, rest = load_settings(payload)
+    if payload.get("session_key") and payload.get("server_uri"):
+        return connect_broker(payload, action)
+    settings = load_settings(payload)
     missing = [name for name in REQUIRED_SETTINGS if not settings[name]]
-    if missing == ["client_secret"]:
-        log(
-            "FATAL",
-            "The secret store holds no client secret for %s. Store it with "
-            "bin/configure_credentials.py --add-client, or use the setup page "
-            "if it is the default service account." % settings["client_id"],
-        )
-        return None, EXIT_VALIDATION_FAILED
     if missing:
         log(
             "FATAL",
@@ -548,23 +507,40 @@ def connect(payload):
             "page, or run bin/configure_credentials.py." % ", ".join(missing),
         )
         return None, EXIT_VALIDATION_FAILED
-    if settings["proxy_url"]:
-        problem = check_proxy_url(settings["proxy_url"])
-        if problem:
-            log("FATAL", "The stored proxy URL is not valid: %s" % problem)
-            return None, EXIT_VALIDATION_FAILED
-        # The URL without the credentials, so the password stays out of the log.
-        log("INFO", "Sending the requests through the proxy %s" % settings["proxy_url"])
-
-    cache = SecretStoreTokenCache(rest, settings["client_id"], log) if rest else None
     client = AdversarialClient(
-        settings["base_url"],
-        settings["client_id"],
-        settings["client_secret"],
-        cache=cache,
-        log=log,
-        proxy=settings["proxy"] or None,
+        settings["base_url"], settings["client_id"], settings["client_secret"], log=log
     )
+    return client, OK
+
+
+def connect_broker(payload, action):
+    """Build a `BrokerClient` and check the stored settings."""
+    config = payload["configuration"]
+    client = BrokerClient(
+        SplunkRest(payload["server_uri"], payload["session_key"]),
+        action,
+        client_id=(config.get("client_id") or "").strip(),
+        base_url=(config.get("base_url") or "").strip(),
+        log=log,
+    )
+    try:
+        answer = client.check()
+    except BrokerSettingsError as error:
+        log("FATAL", str(error))
+        return None, EXIT_VALIDATION_FAILED
+    except SplunkRestError as error:
+        if error.status == 403:
+            log(
+                "FATAL",
+                "The owner of the alert may not use this alert action. Give the role "
+                "of the owner read permission on %s in the Adversarial app: %s"
+                % (action, error),
+            )
+            return None, EXIT_VALIDATION_FAILED
+        log("FATAL", "The Adversarial app endpoint in Splunk failed: %s" % error)
+        return None, EXIT_UNEXPECTED
+    if answer.get("proxy_url"):
+        log("INFO", "Sending the requests through the proxy %s" % answer["proxy_url"])
     return client, OK
 
 
@@ -615,6 +591,12 @@ def submit(create, record, kind):
     except TransportError as error:
         log("FATAL", "The API was not reachable: %s" % error)
         return None, EXIT_NOT_REACHABLE
+    except BrokerSettingsError as error:
+        log("FATAL", str(error))
+        return None, EXIT_VALIDATION_FAILED
+    except SplunkRestError as error:
+        log("FATAL", "The Adversarial app endpoint in Splunk failed: %s" % error)
+        return None, EXIT_UNEXPECTED
 
 
 def created_record(created, key):
@@ -638,7 +620,7 @@ def comment(add, identifier, text):
     try:
         add(identifier, text)
         log("INFO", "Added the Splunk link as a comment on %s" % identifier)
-    except (ApiError, TransportError) as error:
+    except (ApiError, TransportError, BrokerSettingsError, SplunkRestError) as error:
         log("WARN", "Could not add the comment to %s: %s" % (identifier, error))
 
 

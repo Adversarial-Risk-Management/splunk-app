@@ -170,10 +170,11 @@
     </div>
 
     <!--
-      The API URL and the service account come from the setup page. To change
-      them for one alert, set `param.base_url` or `param.client_id` in
+      The API URL and the service account come from the setup page. To use
+      another service account for one alert, set `param.client_id` in
       alert_actions.conf. The client secret always stays in the Splunk secret
-      store: store the secret of another client ID with
-      bin/configure_credentials.py --add-client.
+      store: store the secret of another client ID, with its API URL, with
+      bin/configure_credentials.py --add-client --base-url. A
+      `param.base_url` must be the URL stored for the client ID.
     -->
 </form>

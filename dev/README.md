@@ -126,6 +126,28 @@ reads `.env`. `--keep` keeps the containers, and Splunk Web stays at
     dev/proxy_e2e.sh
     dev/proxy_e2e.sh --keep
 
+## `rbac_e2e.sh`
+
+Test the app for users that are not administrators. The script uses the Splunk
+container of `install.sh`, with the app installed. It makes a configurer with
+the `power` role and an alert owner with a role that inherits `user`. Neither
+holds a capability of the secret store, and the test changes no role for the
+app. It checks that:
+
+1. Neither user can read the secret store directly.
+2. The owner cannot change the settings of the app.
+3. The configurer stores the settings and runs `--verify` through the app.
+4. A change of the API URL without the client secret is refused.
+5. An ad-hoc `sendalert` search of the owner creates an incident.
+6. A saved alert of the owner, started by hand, creates an incident, and the
+   app stores the access token.
+7. A scheduled alert of the owner creates an incident.
+
+The script removes the role, the users and the alerts at the end. The API must
+listen on port 8080 of the workstation, on `0.0.0.0`.
+
+    dev/rbac_e2e.sh
+
 ## `demo.sh`
 
 Run the command line demo. Each scenario shows one part of the feature, with

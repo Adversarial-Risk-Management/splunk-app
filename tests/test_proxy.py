@@ -13,6 +13,7 @@ import threading
 import adversarial_alert as alert
 import configure_credentials
 import pytest
+from conftest import FakeClient
 from adversarial_api import (
     AdversarialClient,
     ProxyError,
@@ -182,30 +183,29 @@ def test_requests_to_splunkd_never_use_a_proxy(servers, monkeypatch):
 # -- the stored setting -------------------------------------------------------
 
 
-def test_an_alert_uses_the_stored_proxy_with_its_password(splunkd):
-    rest = rest_for(splunkd)
+def store_with_proxy(fake):
+    rest = rest_for(fake)
     rest.write_client_secret("arm_sa_a", "arm_sk_a")
     rest.write_proxy_password("pw")
     rest.write_config("https://api.example.test/api", "arm_sa_a",
                       "http://proxy:3128", "splunk")
 
-    settings, _ = alert.load_settings(payload())
 
-    assert settings["proxy_url"] == "http://proxy:3128"
-    assert settings["proxy"] == "http://splunk:pw@proxy:3128"
+def test_an_alert_uses_the_stored_proxy_with_its_password(splunkd, client):
+    store_with_proxy(splunkd)
+
+    _, code = alert.connect(payload(), "adversarial_incident")
+
+    assert code == alert.OK
+    assert FakeClient.instances[-1].proxy == "http://splunk:pw@proxy:3128"
 
 
 def test_the_log_names_the_proxy_without_the_password(splunkd, client, capsys):
-    rest = rest_for(splunkd)
-    rest.write_client_secret("arm_sa_a", "arm_sk_a")
-    rest.write_proxy_password("pw")
-    rest.write_config("https://api.example.test/api", "arm_sa_a",
-                      "http://proxy:3128", "splunk")
+    store_with_proxy(splunkd)
 
-    created, code = alert.connect(payload())
+    _, code = alert.connect(payload(), "adversarial_incident")
 
     assert code == alert.OK
-    assert created.proxy == "http://splunk:pw@proxy:3128"
     log = capsys.readouterr().err
     assert "through the proxy http://proxy:3128" in log
     assert "pw" not in log

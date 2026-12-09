@@ -3,6 +3,7 @@
 import os
 
 import adversarial_alert as alert
+import adversarial_broker
 import pytest
 
 
@@ -98,6 +99,7 @@ def client(monkeypatch):
         return instance
 
     monkeypatch.setattr(alert, "AdversarialClient", factory)
+    monkeypatch.setattr(adversarial_broker, "AdversarialClient", factory)
     return planned
 
 
